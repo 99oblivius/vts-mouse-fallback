@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(windows)]
     if headless || dump {
-        console::attach();
+        win32::attach_console();
     }
 
     let mut settings = Settings::load();
@@ -49,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if dump {
-        return vts::dump(settings.url(), Settings::load_token());
+        return vts::dump(&settings.url(), Settings::load_token());
     }
 
     let mic = audio::Mic::start(settings.mic.clone());
@@ -76,15 +76,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    ui::run(settings, settings_tx, status, mic)
+    // A GUI-subsystem binary has nowhere to print why its window failed or panicked. Only
+    // the main thread, which runs the window, alerts: worker panics are restarted.
+    #[cfg(windows)]
+    {
+        let print = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            print(info);
+            if std::thread::current().name() == Some("main") {
+                win32::alert_stopped(info);
+            }
+        }));
+    }
+
+    let result = ui::run(settings, settings_tx, status, mic);
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        win32::alert_stopped(error);
+    }
+    result
 }
 
 #[cfg(windows)]
-mod console {
+mod win32 {
+    use std::ffi::c_void;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Tells the user why the window closed, in a modal error box; returns once dismissed.
+    pub fn alert_stopped(reason: &dyn std::fmt::Display) {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(
+                owner: *mut c_void,
+                text: *const u16,
+                caption: *const u16,
+                kind: u32,
+            ) -> i32;
+        }
+
+        const MB_ICONERROR: u32 = 0x0000_0010;
+        const MB_SETFOREGROUND: u32 = 0x0001_0000;
+        const MB_TOPMOST: u32 = 0x0004_0000;
+
+        let text = format!(
+            "{} stopped: {reason}\n\nAt startup this can mean the graphics driver lacks OpenGL \
+             2.0, as in a virtual machine without 3D acceleration. --headless runs the fallback \
+             without a window.",
+            crate::APP
+        );
+        let (text, caption) = (wide(&text), wide(crate::APP));
+        // SAFETY: both strings are NUL-terminated UTF-16 and outlive the call; a null owner
+        // is documented as allowed.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
+            )
+        };
+    }
+
     /// A GUI-subsystem binary has no console, so a command-line mode allocates one and
     /// rebinds the standard handles before anything is printed.
-    pub fn attach() {
-        use std::ffi::c_void;
+    pub fn attach_console() {
         use std::ptr;
 
         #[link(name = "kernel32")]
@@ -112,10 +170,6 @@ mod console {
         const STD_OUTPUT: u32 = -11i32 as u32;
         const STD_ERROR: u32 = -12i32 as u32;
         const INVALID_HANDLE: isize = -1;
-
-        fn wide(text: &str) -> Vec<u16> {
-            text.encode_utf16().chain(std::iter::once(0)).collect()
-        }
 
         // Every call below is best effort: on failure the program runs on without console
         // output, which `log!` already tolerates.

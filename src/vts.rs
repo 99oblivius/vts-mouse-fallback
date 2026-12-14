@@ -690,10 +690,12 @@ async fn push(
 
 /// Prints every parameter a plugin has added, then streams the ones added by a tracking
 /// plugin so it is visible which of them stops moving when the source loses the face.
-pub fn dump(url: String, token: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+/// Exits with status 1 after printing a VTS error, so the diagnostics console that a
+/// Windows launch opens holds the message until Enter is pressed either way.
+pub fn dump(url: &str, token: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(async move {
-        let (mut client, _events) = connect(&url, token);
+    let result: Result<(), Error> = runtime.block_on(async {
+        let (mut client, _events) = connect(url, token);
 
         let list = client.send(&InputParameterListRequest {}).await?;
         println!("=== VTS parameter dump ===");
@@ -741,17 +743,23 @@ pub fn dump(url: String, token: Option<String>) -> Result<(), Box<dyn std::error
             );
             tokio::time::sleep(DUMP_INTERVAL).await;
         }
-
-        println!("\n=== done ===");
-        #[cfg(windows)]
-        {
-            println!("Press Enter to close this window.");
-            let mut line = String::new();
-            let _ = std::io::stdin().read_line(&mut line);
-        }
-
         Ok(())
-    })
+    });
+
+    match &result {
+        Ok(()) => println!("\n=== done ==="),
+        Err(error) => log!("\n{}", explain(error, url)),
+    }
+    #[cfg(windows)]
+    {
+        println!("Press Enter to close this window.");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+    if result.is_err() {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 // ---- Helpers ----------------------------------------------------------------------------

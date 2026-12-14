@@ -15,8 +15,11 @@ use silero_vad_crs::SileroVad;
 const VAD_RATE: u32 = 16_000;
 /// How often the manager checks for device requests and stream health.
 const POLL: Duration = Duration::from_millis(250);
-/// Wait before retrying a device that failed to open.
+/// Wait before retrying a device that failed to open, and the first wait before reopening
+/// one that delivered no audio; that wait doubles per silent stream up to
+/// `SILENT_REOPEN_MAX`, since a device that never captures will not start on a reopen.
 const REOPEN_DELAY: Duration = Duration::from_secs(2);
+const SILENT_REOPEN_MAX: Duration = Duration::from_secs(30);
 /// A capture stream that has errored or stopped delivering this long is rebuilt: devices
 /// vanish on unplug, sleep/resume or a default-device change, and some backends report
 /// that only by going silent.
@@ -156,6 +159,8 @@ impl Mic {
 /// Liveness of one capture stream, written by its callbacks and read by `manage`.
 struct Health {
     failed: AtomicBool,
+    /// Whether any data callback has run.
+    delivered: AtomicBool,
     /// Milliseconds since `epoch` at the last data callback.
     beat: AtomicU64,
     epoch: Instant,
@@ -165,6 +170,7 @@ impl Health {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             failed: AtomicBool::new(false),
+            delivered: AtomicBool::new(false),
             beat: AtomicU64::new(0),
             epoch: Instant::now(),
         })
@@ -173,6 +179,11 @@ impl Health {
     fn mark(&self) {
         let now = self.epoch.elapsed().as_millis() as u64;
         self.beat.store(now, Ordering::Relaxed);
+        self.delivered.store(true, Ordering::Relaxed);
+    }
+
+    fn delivered(&self) -> bool {
+        self.delivered.load(Ordering::Relaxed)
     }
 
     fn dead(&self) -> bool {
@@ -193,6 +204,13 @@ fn manage(
 ) {
     let mut stream: Option<(cpal::Stream, Arc<Health>)> = None;
     let mut retry_at = Instant::now();
+    // Consecutive streams on this device that died without delivering any audio.
+    let mut silent: u32 = 0;
+    let report = |text: Option<String>| {
+        if let Ok(mut slot) = error.lock() {
+            *slot = text;
+        }
+    };
 
     loop {
         match requests.recv_timeout(POLL) {
@@ -202,31 +220,55 @@ fn manage(
                     stream = None;
                     store(level, 0.0);
                     retry_at = Instant::now();
+                    silent = 0;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        if stream.as_ref().is_some_and(|(_, health)| health.dead()) {
-            log!("mic: stream lost, reopening");
-            stream = None;
-            store(level, 0.0);
-            retry_at = Instant::now();
+        if let Some((_, health)) = &stream {
+            if health.dead() {
+                if health.delivered() {
+                    log!("mic: stream lost, reopening");
+                    silent = 0;
+                    retry_at = Instant::now();
+                } else {
+                    silent = silent.saturating_add(1);
+                    let wait = REOPEN_DELAY
+                        .saturating_mul(1 << (silent - 1).min(8))
+                        .min(SILENT_REOPEN_MAX);
+                    log!(
+                        "mic: no audio from {desired:?}, reopening in {}s",
+                        wait.as_secs()
+                    );
+                    report(Some(match &desired {
+                        Some(name) => format!("Microphone \"{name}\" delivers no audio"),
+                        None => "Default microphone delivers no audio".to_owned(),
+                    }));
+                    retry_at = Instant::now() + wait;
+                }
+                stream = None;
+                store(level, 0.0);
+            } else if silent > 0 && health.delivered() {
+                silent = 0;
+                report(None);
+            }
         }
 
         if stream.is_none() && Instant::now() >= retry_at {
             let health = Health::new();
             stream = build(desired.as_deref(), level, &health).map(|built| (built, health));
-            if let Ok(mut slot) = error.lock() {
-                *slot = stream.is_none().then(|| match &desired {
+            if stream.is_none() {
+                report(Some(match &desired {
                     Some(name) => format!("Microphone \"{name}\" unavailable"),
                     None => "No microphone found".to_owned(),
-                });
-            }
-            if stream.is_none() {
+                }));
                 log!("mic: cannot open {desired:?}, retrying");
                 retry_at = Instant::now() + REOPEN_DELAY;
+            } else if silent == 0 {
+                // A silent device keeps its error until it actually delivers.
+                report(None);
             }
         }
     }

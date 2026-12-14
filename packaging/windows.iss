@@ -21,8 +21,8 @@ OutputDir=..\dist
 OutputBaseFilename=vts-mouse-fallback-setup
 
 [Tasks]
-Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: autostart; Description: "Start at login"; GroupDescription: "{cm:AdditionalIcons}"
+Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: autostart; Description: "Start at login"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "..\target\x86_64-pc-windows-msvc\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
