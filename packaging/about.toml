@@ -1,0 +1,30 @@
+# The licenses a dependency may carry; `cargo about generate` fails on any other.
+accepted = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+# The crate's own LICENSE omits the Silero Team, whose model and C code it embeds.
+[silero-vad-crs.clarify]
+license = "MIT"
+
+[[silero-vad-crs.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "438ec450e9983cb1cc53c1fd616474f4ac5de2b933924346f07ed0c9ac9da524"
+
+[[silero-vad-crs.clarify.files]]
+path = "native/SILERO_VAD_C_LICENSE"
+license = "MIT"
+checksum = "e07dae17bcd6dc72d185ba19715876c5d630d56cb1c26ce6807d8084d9078dd0"

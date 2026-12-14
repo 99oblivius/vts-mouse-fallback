@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=VTS mouse fallback
+Comment=Drives VTube Studio from mouse, voice and blink while face tracking is lost
+Exec=vts-mouse-fallback
+Icon=vts-mouse-fallback
+Terminal=false
+Categories=Utility;
+StartupWMClass=vts-mouse-fallback

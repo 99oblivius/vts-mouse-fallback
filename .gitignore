@@ -1,0 +1,11 @@
+/target
+# Release bundling (packaging/windows.iss, the release workflow's AppImage and notices steps)
+/dist
+/AppDir
+/appimagetool
+/runtime
+*.AppImage
+/THIRD-PARTY-LICENSES.html
+# nix build
+/result
+/result-*

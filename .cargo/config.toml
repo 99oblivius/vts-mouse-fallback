@@ -1,0 +1,10 @@
+# Static CRT so the Windows build is one self-contained file: without this it imports
+# VCRUNTIME140.dll, which a clean Windows install does not have.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C",
+    "target-feature=+crt-static",
+    "-C",
+    "target-cpu=x86-64",
+    "--remap-path-prefix=/home/livia=~",
+]
