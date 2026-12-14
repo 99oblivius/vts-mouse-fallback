@@ -220,8 +220,8 @@ fn manage(
             stream = build(desired.as_deref(), level, &health).map(|built| (built, health));
             if let Ok(mut slot) = error.lock() {
                 *slot = stream.is_none().then(|| match &desired {
-                    Some(name) => format!("mic: cannot open {name}"),
-                    None => "mic: no input device".to_owned(),
+                    Some(name) => format!("Microphone \"{name}\" unavailable"),
+                    None => "No microphone found".to_owned(),
                 });
             }
             if stream.is_none() {

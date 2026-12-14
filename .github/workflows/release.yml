@@ -109,6 +109,8 @@ jobs:
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           generate_release_notes: true
+          # Latest by version, not by which tag's run finishes last.
+          make_latest: legacy
           files: |
             *.AppImage
             *-setup.exe

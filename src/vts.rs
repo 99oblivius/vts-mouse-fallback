@@ -16,7 +16,7 @@ use vtubestudio::data::{
     InjectParameterDataRequest, InputParameterListRequest, ParameterValue, ParameterValueRequest,
     StatisticsRequest, TrackingStatusChangedEventConfig,
 };
-use vtubestudio::{Client, ClientEvent, ClientEventStream, Error};
+use vtubestudio::{Client, ClientEvent, ClientEventStream, Error, ErrorKind};
 
 use crate::blend::{self, Debounce};
 use crate::settings::{self, Rule, Settings, Source, Tracker};
@@ -58,11 +58,17 @@ const MOUSE_Y: &str = "MousePositionY";
 
 // ---- State ------------------------------------------------------------------------------
 
-/// What the UI shows: the current blend and the latest error.
+/// What the UI shows: the current blend and the latest error, and the source gauges.
 #[derive(Default)]
 pub struct Status {
     pub weight: f64,
     pub error: String,
+    /// Set by the UI while it shows the gauges; sampling every rule costs mouse reads
+    /// and smoothing steps the fallback would otherwise skip while idle.
+    pub preview: bool,
+    /// Per `Settings::rules` index, the source reading as `blend::fraction`s: raw, then
+    /// smoothed. Written each tick while `preview`; cleared when a session ends.
+    pub gauges: Vec<(f32, f32)>,
 }
 
 /// Fallback state for one connection, rebuilt on every (re)connect.
@@ -236,7 +242,7 @@ pub fn spawn(
                 Err(error) if error.is_panic() => {
                     log!("fallback task panicked, restarting");
                     update(&status, |status| {
-                        status.error = "internal error, restarted".to_owned();
+                        status.error = "Internal error, restarted".to_owned();
                     });
                     tokio::time::sleep(RETRY).await;
                 }
@@ -254,7 +260,9 @@ async fn run(
 ) {
     let mut trace = trace.lock().await;
     loop {
-        match session(&mut settings, &status, &level, &mut trace).await {
+        let outcome = session(&mut settings, &status, &level, &mut trace).await;
+        update(&status, |status| status.gauges.clear());
+        match outcome {
             Outcome::EndpointChanged => {}
             Outcome::Retry => tokio::time::sleep(RETRY).await,
         }
@@ -292,7 +300,7 @@ async fn session(
     let mut state = match within(sync(&mut link.client, &subscribe)).await {
         Some(Ok((found, vbridger))) => State::new(found, vbridger),
         Some(Err(error)) => {
-            update(status, |status| status.error = describe(&error));
+            update(status, |status| status.error = explain(&error, &link.url));
             return Outcome::Retry;
         }
         None => return stalled(status),
@@ -323,7 +331,7 @@ async fn session(
                         match within(sync(&mut link.client, &subscribe)).await {
                             Some(Ok((found, vbridger))) => state = State::new(found, vbridger),
                             Some(Err(error)) => {
-                                update(status, |status| status.error = describe(&error));
+                                update(status, |status| status.error = explain(&error, &link.url));
                                 return Outcome::Retry;
                             }
                             None => return stalled(status),
@@ -333,7 +341,7 @@ async fn session(
                         state.raw_found = tracking.face_found;
                     }
                     ClientEvent::Error(error) => {
-                        update(status, |status| status.error = error.to_string());
+                        update(status, |status| status.error = explain(&error, &link.url));
                     }
                     _ => {}
                 }
@@ -368,8 +376,8 @@ async fn tick(
     level: &Arc<AtomicU32>,
     trace: &mut Option<Trace>,
 ) -> Option<()> {
+    let preview = status.lock().is_ok_and(|status| status.preview);
     let rules: Vec<&Rule> = settings.rules.iter().filter(|rule| rule.enabled).collect();
-    let needs_mouse = rules.iter().any(|rule| rule.source.is_mouse());
     let add = settings.tracker == Tracker::VBridger;
     if add != state.add {
         state.add = add;
@@ -380,21 +388,38 @@ async fn tick(
     // now turns active skips its push and leaves the weight at zero, so the ramp starts
     // on the next tick with fresh reads.
     let active = state.driving || state.weight > 0.0 || (settings.enabled && !state.face.found);
+    let needs_mouse = if preview {
+        settings.rules.iter().any(|rule| rule.source.is_mouse())
+    } else {
+        active && rules.iter().any(|rule| rule.source.is_mouse())
+    };
 
     let mut names = vec![VBRIDGER_FLAG.to_owned()];
-    if active {
-        if needs_mouse {
-            names.push(MOUSE_X.to_owned());
-            names.push(MOUSE_Y.to_owned());
-        }
-        if add {
-            names.extend(rules.iter().map(|rule| rule.parameter.clone()));
-        }
+    if needs_mouse {
+        names.push(MOUSE_X.to_owned());
+        names.push(MOUSE_Y.to_owned());
+    }
+    if active && add {
+        names.extend(rules.iter().map(|rule| rule.parameter.clone()));
     }
     link.grow_readers(names.len());
     let values = within(read_values(link.readers.clone(), &mut link.client, &names)).await?;
     if let Some(flag) = values[0] {
         state.vbridger = Some(flag > 0.5);
+    }
+    let mut reads = &values[1..];
+    if needs_mouse {
+        match (reads[0], reads[1]) {
+            (Some(x), Some(y)) => state.mouse = (x, y),
+            _ => {
+                if state.error_due() {
+                    update(status, |status| {
+                        status.error = "Mouse position unavailable".to_owned();
+                    });
+                }
+            }
+        }
+        reads = &reads[2..];
     }
     if !add && state.vbridger == Some(true) && state.error_due() {
         update(status, |status| status.error = WRONG_TRACKER.to_owned());
@@ -419,15 +444,18 @@ async fn tick(
     if active {
         state.weight = blend::step_weight(previous, state.driving, dt_ms, settings.ramp_ms);
     }
-    if active && (state.weight > 0.0 || previous > 0.0) {
+    let pushing = active && (state.weight > 0.0 || previous > 0.0);
+
+    let pushed = sample(state, &settings.rules, level, pushing, preview, status);
+
+    if pushing {
         let frame = Frame {
-            rules: &rules,
-            needs_mouse,
-            reads: &values[1..],
+            rules: &pushed,
+            reads,
             add,
             follow: blend::follow(dt_ms, settings.ramp_ms),
         };
-        sent = within(push(&mut link.client, state, &frame, status, level)).await?;
+        sent = within(push(&mut link.client, &link.url, state, &frame, status)).await?;
         if state.weight == 0.0 {
             state.applied.clear();
             state.held.clear();
@@ -441,10 +469,58 @@ async fn tick(
     Some(())
 }
 
+/// Advances the smoothing one step for the enabled rules when `pushing` and for every
+/// rule when `preview`, each rule at most once, and publishes the gauges when `preview`.
+/// Returns the enabled rules with their smoothed readings when `pushing`.
+fn sample<'a>(
+    state: &mut State,
+    rules: &'a [Rule],
+    level: &AtomicU32,
+    pushing: bool,
+    preview: bool,
+    status: &Arc<Mutex<Status>>,
+) -> Vec<(&'a Rule, f64)> {
+    let elapsed = state.session.elapsed().as_secs_f64();
+    let mut pushed = Vec::new();
+    let mut gauges = Vec::new();
+    for rule in rules {
+        let push = pushing && rule.enabled;
+        if !(push || preview) {
+            continue;
+        }
+        let raw = reading(state, rule.source, level, elapsed);
+        let smoothed = blend::smooth(&mut state.smoothed, &rule.parameter, raw, rule.smoothing);
+        if push {
+            pushed.push((rule, smoothed));
+        }
+        if preview {
+            gauges.push((
+                blend::fraction(rule.source, raw) as f32,
+                blend::fraction(rule.source, smoothed) as f32,
+            ));
+        }
+    }
+    if preview {
+        update(status, |status| status.gauges = gauges);
+    }
+    pushed
+}
+
+/// A source's raw reading: mouse axes in -1..=1, every other source in 0..=1.
+fn reading(state: &State, source: Source, level: &AtomicU32, elapsed_s: f64) -> f64 {
+    match source {
+        Source::MouseX => state.mouse.0.clamp(-1.0, 1.0),
+        Source::MouseY => state.mouse.1.clamp(-1.0, 1.0),
+        Source::Voice => f64::from(crate::audio::read(level)),
+        Source::Blink => blend::blink(elapsed_s),
+        Source::Fixed => 1.0,
+    }
+}
+
 fn stalled(status: &Arc<Mutex<Status>>) -> Outcome {
     log!("VTS stopped answering, reconnecting");
     update(status, |status| {
-        status.error = "VTS stopped answering".to_owned();
+        status.error = "VTube Studio not responding".to_owned();
     });
     Outcome::Retry
 }
@@ -526,9 +602,9 @@ async fn read_value(client: &mut Client, name: &str) -> Option<f64> {
 
 /// What one push works from, all read in the same frame.
 struct Frame<'a> {
-    rules: &'a [&'a Rule],
-    needs_mouse: bool,
-    /// The mouse axes when `needs_mouse`, then, in `add` mode, one current value per rule.
+    /// Each enabled rule with its smoothed source reading.
+    rules: &'a [(&'a Rule, f64)],
+    /// In `add` mode, one current value per rule.
     reads: &'a [Option<f64>],
     add: bool,
     follow: f64,
@@ -536,40 +612,17 @@ struct Frame<'a> {
 
 async fn push(
     client: &mut Client,
+    url: &str,
     state: &mut State,
     frame: &Frame<'_>,
     status: &Arc<Mutex<Status>>,
-    level: &Arc<AtomicU32>,
 ) -> Vec<Sent> {
     let face_seen = state.vbridger == Some(true);
     let mut reads = frame.reads.iter().copied();
-
-    if frame.needs_mouse {
-        match (reads.next().flatten(), reads.next().flatten()) {
-            (Some(x), Some(y)) => state.mouse = (x, y),
-            _ => {
-                if state.error_due() {
-                    update(status, |status| {
-                        status.error = "mouse read failed".to_owned();
-                    });
-                }
-            }
-        }
-    }
-
-    let elapsed = state.session.elapsed().as_secs_f64();
     let weight = state.weight;
 
     let mut sent = Vec::with_capacity(frame.rules.len());
-    for rule in frame.rules {
-        let raw = match rule.source {
-            Source::MouseX => state.mouse.0.clamp(-1.0, 1.0),
-            Source::MouseY => state.mouse.1.clamp(-1.0, 1.0),
-            Source::Voice => f64::from(crate::audio::read(level)),
-            Source::Blink => blend::blink(elapsed),
-            Source::Fixed => 1.0,
-        };
-        let smoothed = blend::smooth(&mut state.smoothed, &rule.parameter, raw, rule.smoothing);
+    for &(rule, smoothed) in frame.rules {
         let target = blend::target(rule, smoothed);
 
         if frame.add {
@@ -626,15 +679,7 @@ async fn push(
         Ok(_) => {}
         Err(error) => {
             if state.error_due() {
-                let blocked = error.to_api_error().is_some_and(|api| {
-                    api.error_id == ErrorId::INJECT_DATA_PARAM_CONTROLLED_BY_OTHER_PLUGIN
-                });
-                let text = if blocked {
-                    WRONG_TRACKER.to_owned()
-                } else {
-                    format!("injection: {}", describe(&error))
-                };
-                update(status, |status| status.error = text);
+                update(status, |status| status.error = explain(&error, url));
             }
         }
     }
@@ -715,6 +760,26 @@ fn update(status: &Arc<Mutex<Status>>, change: impl FnOnce(&mut Status)) {
     if let Ok(mut status) = status.lock() {
         change(&mut status);
     }
+}
+
+/// A VTS error as the status line shows it: known causes in plain words, anything else
+/// with its whole source chain.
+fn explain(error: &Error, url: &str) -> String {
+    let known = match error.to_api_error().map(|api| api.error_id) {
+        Some(ErrorId::TOKEN_REQUEST_DENIED) => "Plugin access denied in VTube Studio",
+        Some(ErrorId::TOKEN_REQUEST_CURRENTLY_ONGOING) => {
+            "Waiting for plugin approval in VTube Studio"
+        }
+        Some(ErrorId::API_ACCESS_DEACTIVATED) => "VTube Studio plugin API is off",
+        Some(ErrorId::INJECT_DATA_PARAM_CONTROLLED_BY_OTHER_PLUGIN) => WRONG_TRACKER,
+        Some(ErrorId::INJECT_DATA_PARAM_NAME_NOT_FOUND) => "Parameter missing in VTube Studio",
+        None if error.has_kind(ErrorKind::ConnectionRefused) => {
+            return format!("VTube Studio not reachable ({url})");
+        }
+        None if error.has_kind(ErrorKind::ConnectionDropped) => "Connection to VTube Studio lost",
+        _ => return format!("VTube Studio error: {}", describe(error)),
+    };
+    known.to_owned()
 }
 
 /// An error with its whole source chain, `: `-separated. A source that only repeats the

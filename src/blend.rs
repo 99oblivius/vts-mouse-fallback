@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::settings::Rule;
+use crate::settings::{Rule, Source};
 
 /// Found time counts double so a source that reports found even part of the time wins:
 /// a flapping tracker should hand control back, never strand the model on the mouse.
@@ -96,14 +96,19 @@ pub fn smooth(values: &mut HashMap<String, f64>, key: &str, raw: f64, smoothing:
     next
 }
 
-/// Maps a source reading onto the rule's parameter range.
-pub fn target(rule: &Rule, reading: f64) -> f64 {
-    let fraction = if rule.source.is_mouse() {
+/// A source reading as a 0..=1 fraction of the rule's range: mouse axes span -1..=1,
+/// every other source 0..=1.
+pub fn fraction(source: Source, reading: f64) -> f64 {
+    if source.is_mouse() {
         f64::midpoint(reading, 1.0)
     } else {
         reading
-    };
-    rule.min + fraction * (rule.max - rule.min)
+    }
+}
+
+/// Maps a source reading onto the rule's parameter range.
+pub fn target(rule: &Rule, reading: f64) -> f64 {
+    rule.min + fraction(rule.source, reading) * (rule.max - rule.min)
 }
 
 /// Eye openness for a periodic blink: 1 open, dipping to 0 and back once per period.

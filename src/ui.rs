@@ -34,6 +34,10 @@ const SLIDER_TRACK: Color32 = Color32::from_rgb(30, 30, 34);
 const SLIDER_TICK: Color32 = Color32::from_rgb(132, 132, 140);
 /// Toggle track when on; also the selected button and filled slider.
 const TRACK_ON: Color32 = Color32::from_rgb(52, 112, 214);
+/// A source gauge's fill, dark enough to keep `INK` labels readable, and its
+/// smoothing-lag band halfway to `CONTROL_BG`.
+const GAUGE: Color32 = Color32::from_rgb(104, 104, 112);
+const GAUGE_LAG: Color32 = Color32::from_rgb(75, 75, 81);
 const TRACK_OFF: Color32 = Color32::from_rgb(168, 106, 26);
 const STRIPE_OFF: Color32 = Color32::from_rgb(110, 66, 14);
 const TRACK_OUTLINE: Color32 = Color32::from_rgb(18, 18, 20);
@@ -46,6 +50,7 @@ const KNOB_SHADOW: Color32 = Color32::from_black_alpha(110);
 const BASE: [f32; 2] = [600.0, 250.0];
 const PAGE_MARGIN: i8 = 16;
 const ERROR_TEXT_SIZE: f32 = 11.0;
+const VERSION_TEXT_SIZE: f32 = 11.0;
 const CONTROL_HEIGHT: f32 = 20.0;
 const CELL_HEIGHT: f32 = 22.0;
 const SCALES: [(&str, f32); 4] = [("50%", 0.5), ("100%", 1.0), ("150%", 1.5), ("300%", 3.0)];
@@ -74,6 +79,8 @@ const RESIZE_FRAMES: u8 = 2;
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 /// Redraw interval for the live blend and mic meter.
 const REPAINT: Duration = Duration::from_millis(100);
+/// Redraw interval while the rules window shows the source gauges.
+const GAUGE_REPAINT: Duration = Duration::from_millis(33);
 
 // ---- App --------------------------------------------------------------------------------
 
@@ -104,6 +111,8 @@ struct App {
     params_open: bool,
     /// Measured height the rules window needs; 0 until first measured.
     params_height: f32,
+    /// This frame's copy of `Status::gauges`, kept to reuse its allocation.
+    gauges: Vec<(f32, f32)>,
     /// Toggle knob position 0..=1, animated toward the enabled state.
     knob: f32,
     toggle_drag: bool,
@@ -130,6 +139,7 @@ pub fn run(
         dirty_at: None,
         params_open: false,
         params_height: 0.0,
+        gauges: Vec::new(),
         toggle_drag: false,
         resize_frames: STARTUP_RESIZE_FRAMES,
         mic,
@@ -307,6 +317,17 @@ impl App {
                             self.settings.save();
                         }
                     }
+
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                    .size(VERSION_TEXT_SIZE)
+                                    .color(MUTED_INK),
+                            )
+                            .extend(),
+                        );
+                    });
                 },
             );
         });
@@ -356,7 +377,7 @@ impl App {
                 ui.end_row();
 
                 ui.label("Tracker");
-                if cycle_button(ui, 80.0, self.draft.tracker.label())
+                if cycle_button(ui, 80.0, self.draft.tracker.label(), None)
                     .on_hover_text(
                         "What tracks your face. VTS: VTube Studio's own tracking. \
                          VBridger: VBridger drives the model; pick it whenever VBridger runs.",
@@ -420,7 +441,7 @@ impl App {
                             .auto_shrink([false, false])
                             .show(ui, |ui| self.rules_table(ui));
 
-                        let needed = scroll.inner_rect.height() + PARAM_CHROME;
+                        let needed = scroll.content_size.y + PARAM_CHROME;
                         if (needed - self.params_height).abs() > 2.0 {
                             self.params_height = needed;
                             self.resize_frames = RESIZE_FRAMES;
@@ -493,7 +514,8 @@ impl App {
 
         row_separator(ui, table_width);
 
-        for rule in &mut self.draft.rules {
+        for (index, rule) in self.draft.rules.iter_mut().enumerate() {
+            let gauge = self.gauges.get(index).copied();
             ui.horizontal(|ui| {
                 cell(ui, PARAM_COLS[0], |ui| {
                     if enable_toggle(ui, rule.enabled).clicked() {
@@ -505,7 +527,7 @@ impl App {
                     ui.label(egui::RichText::new(&rule.parameter).monospace().size(12.0));
                 });
                 cell(ui, PARAM_COLS[2], |ui| {
-                    if cycle_button(ui, PARAM_COLS[2] - 4.0, rule.source.label())
+                    if cycle_button(ui, PARAM_COLS[2] - 4.0, rule.source.label(), gauge)
                         .on_hover_text("Click to cycle source")
                         .clicked()
                     {
@@ -551,7 +573,11 @@ impl eframe::App for App {
         }
 
         ui.painter().rect_filled(ui.max_rect(), 0.0, BG);
-        ui.ctx().request_repaint_after(REPAINT);
+        ui.ctx().request_repaint_after(if self.params_open {
+            GAUGE_REPAINT
+        } else {
+            REPAINT
+        });
 
         let refresh = self.resize_frames > 0;
         if refresh {
@@ -572,6 +598,13 @@ impl eframe::App for App {
             });
 
         self.flush_save();
+
+        if let Ok(mut status) = self.status.lock() {
+            status.preview = self.params_open;
+            if self.params_open {
+                self.gauges.clone_from(&status.gauges);
+            }
+        }
 
         if self.params_open {
             self.parameters_window(ui.ctx(), refresh);
@@ -726,8 +759,12 @@ fn text_button(ui: &mut egui::Ui, size: Vec2, label: &str, selected: bool) -> eg
         CONTROL_BG
     };
 
-    let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, fill);
+    ui.painter().rect_filled(rect, 3.0, fill);
+    button_label(ui.painter(), rect, label);
+    response
+}
+
+fn button_label(painter: &egui::Painter, rect: Rect, label: &str) {
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -735,13 +772,40 @@ fn text_button(ui: &mut egui::Ui, size: Vec2, label: &str, selected: bool) -> eg
         egui::FontId::proportional(13.0),
         INK,
     );
-
-    response
 }
 
-/// A button showing a `Choice`'s label; clicking advances it.
-fn cycle_button(ui: &mut egui::Ui, width: f32, label: &str) -> egui::Response {
-    text_button(ui, Vec2::new(width, CONTROL_HEIGHT), label, false)
+/// A button showing a `Choice`'s label; clicking advances it. A `gauge` of raw and
+/// smoothed 0..=1 fractions fills it from the left: `GAUGE` up to the lower of the two,
+/// `GAUGE_LAG` between them, so the dimmer band is the smoothing lag.
+fn cycle_button(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    gauge: Option<(f32, f32)>,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, if hovered { BUTTON_HOVER } else { CONTROL_BG });
+
+    if let Some((raw, smoothed)) = gauge {
+        for (fraction, color) in [(raw.max(smoothed), GAUGE_LAG), (raw.min(smoothed), GAUGE)] {
+            // NaN fails the comparison and draws nothing.
+            if fraction > 0.0 {
+                let right = rect.left() + rect.width() * fraction.min(1.0);
+                let color = if hovered { tint(color, 1.25) } else { color };
+                painter
+                    .with_clip_rect(Rect::from_min_max(
+                        rect.min,
+                        Pos2::new(right, rect.bottom()),
+                    ))
+                    .rect_filled(rect, 3.0, color);
+            }
+        }
+    }
+
+    button_label(painter, rect, label);
+    response
 }
 
 fn reset_button(ui: &mut egui::Ui) -> egui::Response {
